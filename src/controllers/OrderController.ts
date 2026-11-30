@@ -4,6 +4,7 @@ import Restaurant, { MenuItemType } from "../models/restaurant";
 import Order from "../models/order";
 import GroupOrder from "../models/groupOrder";
 import User from "../models/user";
+import { emitGroupOrderUpdate, isWebSocketEnabled } from "../socket";
 
 const STRIPE = new Stripe(process.env.STRIPE_API_KEY as string);
 const FRONTEND_URL = process.env.FRONTEND_URL as string;
@@ -22,15 +23,12 @@ const getMyOrders = async (req: Request, res: Response) => {
   }
 };
 
-
-type cartItem = {
-  menuItemId: string;
-  name: string;
-  quantity: string;
-};
-
 type CheckoutSessionRequest = {
-  cartItems: cartItem [];
+  cartItems: {
+    menuItemId: string;
+    name: string;
+    quantity: string;
+  }[];
   deliveryDetails: {
     email: string;
     name: string;
@@ -47,13 +45,18 @@ const handleIndividualOrderPayment = async (orderId: string, session: any) => {
     console.error(`Order not found.`);
     return;
   }
-  
+
   order.totalAmount = session.amount_total;
   order.status = "paid";
   await order.save();
 };
 
-const handleGroupOrderPayment = async (groupOrderId: string, userId: string, name: string, session: any) => {
+const handleGroupOrderPayment = async (
+  groupOrderId: string,
+  userId: string,
+  name: string,
+  session: any
+) => {
   const groupOrder = await GroupOrder.findById(groupOrderId);
   if (!groupOrder) {
     console.error(`Group order not found: ${groupOrderId}`);
@@ -66,19 +69,29 @@ const handleGroupOrderPayment = async (groupOrderId: string, userId: string, nam
     return;
   }
 
+  // Dedupe: never add the same user twice, even if the webhook fires
+  // alongside the client-side confirm fallback.
+  if (
+    groupOrder.paidParticipants.some(
+      (p) => p.user && p.user.toString() === user._id.toString()
+    )
+  ) {
+    console.log(`User ${userId} already in paidParticipants, skipping`);
+    return;
+  }
+
   if (groupOrder.deliveryDetails) {
     if (groupOrder.deliveryDetails.name != "") {
       groupOrder.deliveryDetails.name += `, ${name}`;
     } else {
       groupOrder.deliveryDetails.name = name;
-
     }
   }
 
   groupOrder.paidParticipants.push({
     email: session.customer_details.email,
     amount: session.amount_total,
-    user: user._id
+    user: user._id,
   });
 
   if (groupOrder.paidParticipants.length === groupOrder.totalParticipants) {
@@ -87,6 +100,7 @@ const handleGroupOrderPayment = async (groupOrderId: string, userId: string, nam
     const newOrder = new Order({
       restaurant: groupOrder.restaurant,
       user: groupOrder.initiator,
+      groupOrderId: groupOrder._id,
       status: "paid",
       deliveryDetails: groupOrder.deliveryDetails,
       cartItems: groupOrder.cartItems,
@@ -97,6 +111,11 @@ const handleGroupOrderPayment = async (groupOrderId: string, userId: string, nam
   }
 
   await groupOrder.save();
+
+  // Real-time: push the updated state to every client watching this group order
+  if (isWebSocketEnabled()) {
+    await emitGroupOrderUpdate(groupOrderId);
+  }
 };
 
 const stripeWebhookHandler = async (req: Request, res: Response) => {
@@ -123,12 +142,11 @@ const stripeWebhookHandler = async (req: Request, res: Response) => {
       if (groupOrderId) {
         await handleGroupOrderPayment(groupOrderId, userId, name, session);
       } else if (orderId) {
-        console.log("bueno")
         await handleIndividualOrderPayment(orderId, session);
       }
     }
   }
-}
+};
 
 const createCheckoutSession = async (req: Request, res: Response) => {
   try {
@@ -154,7 +172,7 @@ const createCheckoutSession = async (req: Request, res: Response) => {
     }
   } catch (error: any) {
     console.log(error);
-    res.status(500).json({ message: error.raw.message });
+    res.status(500).json({ message: error.raw?.message || error.message || "Unable to create checkout session" });
   }
 };
 
@@ -177,10 +195,7 @@ const handleGroupCheckout = async (
   groupOrder.initiatorName = checkoutSessionRequest.deliveryDetails.name;
   groupOrder.restaurantName = restaurant.restaurantName;
 
-
-  await groupOrder.save()
-
-  console.log(groupOrder)
+  await groupOrder.save();
 
   if (
     groupOrder.paidParticipants.some(
@@ -197,7 +212,7 @@ const handleGroupCheckout = async (
       {
         price_data: {
           currency: "usd",
-          unit_amount: Math.round(groupOrder.amountPerPerson), // Now properly converted to cents
+          unit_amount: Math.round(groupOrder.amountPerPerson),
           product_data: {
             name: "Your share of the group order",
           },
@@ -227,33 +242,27 @@ const handleIndividualCheckout = async (
   res: Response,
   restaurant: any
 ) => {
+  const lineItems = createLineItems(
+    checkoutSessionRequest,
+    restaurant.menuItems
+  );
 
-  let totalAmount = 0;
-  checkoutSessionRequest.cartItems.forEach((item: cartItem) => {
-    const menuItem = restaurant.menuItems.find(
-      (menuItem:MenuItemType) => menuItem._id.toString() === item.menuItemId
-    );
-    if (menuItem) {
-      totalAmount += menuItem.price * parseInt(item.quantity);
-    }
-  });
-
-  totalAmount += restaurant.deliveryPrice;
+  const totalAmount =
+    lineItems.reduce(
+      (total, item) =>
+        total + (item.price_data?.unit_amount || 0) * (item.quantity || 1),
+      0
+    ) + Math.round(restaurant.deliveryPrice);
 
   const newOrder = new Order({
     restaurant: restaurant,
     user: req.userId,
     status: "placed",
     deliveryDetails: checkoutSessionRequest.deliveryDetails,
-    totalAmount: totalAmount,
     cartItems: checkoutSessionRequest.cartItems,
+    totalAmount: totalAmount,
     createdAt: new Date(),
   });
-
-  const lineItems = createLineItems(
-    checkoutSessionRequest,
-    restaurant.menuItems
-  );
 
   const session = await createSession(
     lineItems,
@@ -285,10 +294,12 @@ const createLineItems = (
       throw new Error(`Menu item not found: ${cartItem.menuItemId}`);
     }
 
+    const unitAmount = Math.round(menuItem.price);
+
     const line_item: Stripe.Checkout.SessionCreateParams.LineItem = {
       price_data: {
         currency: "usd",
-        unit_amount: menuItem.price,
+        unit_amount: unitAmount,
         product_data: {
           name: menuItem.name,
         },
@@ -312,6 +323,8 @@ const createSession = async (
   isGroupOrder: boolean = false,
   groupId: string | null = null
 ) => {
+  const deliveryAmount = Math.round(deliveryPrice);
+
   const sessionData = await STRIPE.checkout.sessions.create({
     line_items: lineItems,
     shipping_options: isGroupOrder
@@ -322,7 +335,7 @@ const createSession = async (
               display_name: "Delivery",
               type: "fixed_amount",
               fixed_amount: {
-                amount: deliveryPrice,
+                amount: deliveryAmount,
                 currency: "usd",
               },
             },
@@ -335,9 +348,11 @@ const createSession = async (
       userId,
       name,
       isGroupOrder: isGroupOrder.toString(),
-      groupOrderId: groupId
+      groupOrderId: groupId,
     },
-    success_url: isGroupOrder ? `${FRONTEND_URL}/group-order-status?success=true`: `${FRONTEND_URL}/order-status?success=true`,
+    success_url: isGroupOrder
+      ? `${FRONTEND_URL}/group-order-status?success=true&groupOrderId=${groupId}`
+      : `${FRONTEND_URL}/order-status?success=true`,
     cancel_url: `${FRONTEND_URL}/detail/${restaurantId}?cancelled=true`,
   });
 
@@ -346,8 +361,7 @@ const createSession = async (
 
 const createGroupOrder = async (req: Request, res: Response) => {
   try {
-    const { cartItems, restaurantId } =
-      req.body;
+    const { cartItems, restaurantId } = req.body;
 
     const restaurant = await Restaurant.findById(restaurantId);
 
@@ -356,9 +370,9 @@ const createGroupOrder = async (req: Request, res: Response) => {
     }
 
     let totalAmount = 0;
-    cartItems.forEach((item:cartItem) => {
+    cartItems.forEach((item: any) => {
       const menuItem = restaurant.menuItems.find(
-        (menuItem) => menuItem._id.toString() === item.menuItemId
+        (menuItem: any) => menuItem._id.toString() === item.menuItemId
       );
       if (menuItem) {
         totalAmount += menuItem.price * parseInt(item.quantity);
@@ -371,22 +385,18 @@ const createGroupOrder = async (req: Request, res: Response) => {
       restaurant: restaurant._id,
       initiator: req.userId,
       status: "created",
-      // deliveryDetails: deliveryDetails,
       cartItems: cartItems,
       totalParticipants: 4,
       paidParticipants: [],
-      totalAmount: totalAmount, // this will be updated as participants pay
-      amountPerPerson: (totalAmount/4).toFixed(2),
+      totalAmount: totalAmount,
+      amountPerPerson: (totalAmount / 4).toFixed(2),
       createdAt: new Date(),
-
     });
 
     await newGroupOrder.save();
 
-    // Create a shareable link using the group order ID
     const shareableLink = `${FRONTEND_URL}/join-order/${newGroupOrder._id}`;
 
-    // Return both the group order data and the shareable link
     res.status(201).json({
       groupOrder: newGroupOrder,
       shareableLink: shareableLink,
@@ -400,7 +410,9 @@ const createGroupOrder = async (req: Request, res: Response) => {
 
 const getGroupOrder = async (req: Request, res: Response) => {
   try {
-    const groupOrder = await GroupOrder.find({'paidParticipants.user': req.userId})
+    const groupOrder = await GroupOrder.find({
+      $or: [{ initiator: req.userId }, { "paidParticipants.user": req.userId }],
+    })
       .populate("restaurant")
       .populate("paidParticipants.user");
 
@@ -415,7 +427,7 @@ const getGroupOrder = async (req: Request, res: Response) => {
   }
 };
 
-const getLinkAndOrder = async (req: Request, res: Response) => { 
+const getLinkAndOrder = async (req: Request, res: Response) => {
   try {
     const { groupOrderId } = req.body;
 
@@ -425,10 +437,8 @@ const getLinkAndOrder = async (req: Request, res: Response) => {
       return res.status(404).json({ message: "Group order not found" });
     }
 
-    // Create a shareable link using the group order ID
     const shareableLink = `${FRONTEND_URL}/join-order/${groupOrder._id}`;
 
-    // Return both the group order data and the shareable link
     res.status(201).json({
       groupOrder: groupOrder,
       shareableLink: shareableLink,
@@ -438,7 +448,7 @@ const getLinkAndOrder = async (req: Request, res: Response) => {
     console.log(error);
     res.status(500).json({ message: "Something went wrong" });
   }
-}
+};
 
 const joinGroupOrder = async (req: Request, res: Response) => {
   try {
@@ -451,15 +461,15 @@ const joinGroupOrder = async (req: Request, res: Response) => {
     }
 
     if (
-      groupOrder.paidParticipants.some((p) => p.email === deliveryDetails.email)
+      groupOrder.paidParticipants.some(
+        (p) => p.email === deliveryDetails.email
+      )
     ) {
       return res
         .status(400)
         .json({ message: "You have already joined and paid" });
     } else if (groupOrder.status == "paid") {
-      return res
-        .status(400)
-        .json({ message: "Group Order is full" });
+      return res.status(400).json({ message: "Group Order is full" });
     }
 
     const session = await createSession(
@@ -476,11 +486,11 @@ const joinGroupOrder = async (req: Request, res: Response) => {
         },
       ],
       groupOrder._id.toString(),
-      0, // No delivery fee for group participants
+      0,
       groupOrder.restaurant.toString(),
       req.userId,
       deliveryDetails.name,
-      true, // isGroupOrder
+      true,
       groupOrderId
     );
 
@@ -496,6 +506,88 @@ const joinGroupOrder = async (req: Request, res: Response) => {
 };
 
 
+const confirmGroupPayment = async (req: Request, res: Response) => {
+  try {
+    const { groupOrderId } = req.body;
+
+    const groupOrder = await GroupOrder.findById(groupOrderId);
+    if (!groupOrder) {
+      return res.status(404).json({ message: "Group order not found" });
+    }
+
+    const user = await User.findById(req.userId);
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    // Atomic push: the $ne filter guarantees this user is only added once,
+    // even if two confirm requests arrive concurrently (e.g. React StrictMode
+    // double-firing the redirect effect in dev).
+    const result = await GroupOrder.updateOne(
+      {
+        _id: groupOrder._id,
+        "paidParticipants.user": { $ne: user._id },
+      },
+      {
+        $push: {
+          paidParticipants: {
+            email: user.email,
+            amount: groupOrder.amountPerPerson,
+            user: user._id,
+          },
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res
+        .status(200)
+        .json({ message: "Already confirmed", groupOrder });
+    }
+
+    // Re-read the fresh document (now includes the pushed participant)
+    const updated = await GroupOrder.findById(groupOrderId);
+    if (!updated) {
+      return res.status(404).json({ message: "Group order not found" });
+    }
+
+    if (updated.deliveryDetails) {
+      if (updated.deliveryDetails.name != "") {
+        updated.deliveryDetails.name += `, ${user.name}`;
+      } else {
+        updated.deliveryDetails.name = user.name;
+      }
+    }
+
+    if (updated.paidParticipants.length === updated.totalParticipants) {
+      updated.status = "paid";
+      const newOrder = new Order({
+        restaurant: updated.restaurant,
+        user: updated.initiator,
+        groupOrderId: updated._id,
+        status: "paid",
+        deliveryDetails: updated.deliveryDetails,
+        cartItems: updated.cartItems,
+        createdAt: new Date(),
+        totalAmount: updated.totalAmount,
+      });
+      await newOrder.save();
+    }
+
+    await updated.save();
+
+    // Real-time: notify all participants that a member's payment landed
+    if (isWebSocketEnabled()) {
+      await emitGroupOrderUpdate(groupOrderId);
+    }
+
+    res.status(200).json({ message: "Payment confirmed", groupOrder: updated });
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({ message: "Something went wrong" });
+  }
+};
+
 export default {
   getMyOrders,
   createCheckoutSession,
@@ -503,5 +595,7 @@ export default {
   createGroupOrder,
   getGroupOrder,
   joinGroupOrder,
-  getLinkAndOrder
+  getLinkAndOrder,
+  confirmGroupPayment,
 };
+

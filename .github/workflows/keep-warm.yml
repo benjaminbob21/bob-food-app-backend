@@ -1,0 +1,55 @@
+name: keep-warm
+
+# Continuous 6-hour spans on the self-hosted ARM64 VM runner:
+# probes Render every 10 minutes for ~5h55m so it never hits the 15-minute
+# inactivity sleep window.
+
+on:
+  schedule:
+    - cron: "7 */6 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: keep-warm
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: [self-hosted, ARM64]
+    timeout-minutes: 360
+    steps:
+      - name: Keep Render services warm (every 10 min for ~5h55m)
+        env:
+          BACKEND_HEALTH_URL: ${{ secrets.BACKEND_HEALTH_URL }}
+          FRONTEND_URL: ${{ secrets.FRONTEND_URL }}
+        run: |
+          set -uo pipefail
+
+          if [ -z "$BACKEND_HEALTH_URL" ]; then
+            echo "ERROR: Set the BACKEND_HEALTH_URL repository secret (e.g. https://<your-backend>.onrender.com/health)."
+            exit 1
+          fi
+
+          deadline=$(( $(date +%s) + 21300 ))
+          i=0
+          while :; do
+            i=$((i + 1))
+            ts=$(date -u +%H:%M:%SZ)
+
+            if code=$(curl -fsS -o /dev/null -w "%{http_code}" --max-time 60 "$BACKEND_HEALTH_URL"); then
+              echo "[$ts] #$i backend $BACKEND_HEALTH_URL -> HTTP $code"
+            else
+              echo "[$ts] #$i backend probe failed"
+            fi
+
+            if [ -n "$FRONTEND_URL" ]; then
+              if fcode=$(curl -fsS -o /dev/null -w "%{http_code}" --max-time 60 "$FRONTEND_URL"); then
+                echo "[$ts] #$i frontend $FRONTEND_URL -> HTTP $fcode"
+              else
+                echo "[$ts] #$i frontend probe failed"
+              fi
+            fi
+
+            [ "$(date +%s)" -ge "$deadline" ] && { echo "5h55m window complete."; exit 0; }
+            sleep 600
+          done
