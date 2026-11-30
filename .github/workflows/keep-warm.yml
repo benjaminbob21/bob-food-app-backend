@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   probe:
-    runs-on: [self-hosted, ARM64]
+    runs-on: [bobhosted, firstselfhosted]
     timeout-minutes: 360
     steps:
       - name: Keep Render services warm (every 10 min for ~5h55m)
